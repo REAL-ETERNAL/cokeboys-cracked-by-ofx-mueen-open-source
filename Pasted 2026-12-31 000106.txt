@@ -1,0 +1,350 @@
+-- ofx // full key-system removal for the exact Cokeboys Blox Fruits main.lua
+-- Target: https://raw.githubusercontent.com/cokeboysclient/cokeboys-bloxfruits/refs/heads/main/main.lua
+-- Payload: recovered real Cokeboys client (2,317,908 B, Luraph v15) from
+--          https://raw.githubusercontent.com/Viabha/cokeboys-bloxfruits/main/main.lua
+-- Strips: loader key GUI, rejoin-saved flow, LuaProt ?k= gate, payload key GUI.
+
+local LOADER_URL  = "https://raw.githubusercontent.com/cokeboysclient/cokeboys-bloxfruits/refs/heads/main/main.lua"
+local PAYLOAD_URL = "https://raw.githubusercontent.com/Viabha/cokeboys-bloxfruits/main/main.lua"
+local KEY = nil              -- FILL: DB-valid LuaProt key, only if you want LuaProt's own delivery
+local CAPTURED_PAYLOAD = nil -- FILL: local feature Lua source, overrides PAYLOAD_URL
+
+print("[ofx] stage 1: fetching real feature client")
+local feature = CAPTURED_PAYLOAD
+if type(feature) ~= "string" or #feature < 100000 then
+    feature = game:HttpGet(PAYLOAD_URL)
+end
+assert(type(feature) == "string" and #feature > 100000, "[ofx] feature payload fetch failed")
+print("[ofx] stage 2: feature fetched " .. #feature .. "B")
+
+-- Crack the recovered client's own auth state machine in plaintext:
+-- boot validator returns forged success, Q[6] accepts it, W gets X[6].valid.
+local function crackFeature(source)
+    local steps = {
+        {
+            'local g,i,G,w=X[23][4][X[23][7]](n,H,t,X[24]);',
+            'local g,i,G,w=true,"",{success=true,valid=true},false;',
+            "boot-validator",
+        },
+        {
+            'if type(U)~="string"or U==""or type(f)~="table"or f.success~=true then return false;end;',
+            'if type(U)~="string"or U==""then return false;end;f={success=true,valid=true};',
+            "Q6-guard",
+        },
+        {
+            'X[13][4][X[13][7]](f);',
+            'X[13][4][X[13][7]](f);pcall(function()X[6].valid=true end);pcall(function()X[2].valid=true end);',
+            "Q6-valid-state",
+        },
+    }
+    for _, step in ipairs(steps) do
+        local a, b, label = step[1], step[2], step[3]
+        local first, last = source:find(a, 1, true)
+        assert(first, "[ofx] missing feature anchor: " .. label)
+        assert(not source:find(a, last + 1, true), "[ofx] feature anchor not unique: " .. label)
+        source = source:sub(1, first - 1) .. b .. source:sub(last + 1)
+    end
+    return source
+end
+feature = crackFeature(feature)
+
+-- Superset success body for every validator in the chain.
+local OK_JSON = [==[{"success":true,"valid":true,"ok":true,"allowed":true,"authenticated":true,"status":"VALID","code":200,"message":"ok","reason":"","credential":"ofx-credential","reporterId":"ofx","expiresAt":4102444800,"expires":4102444800,"expire":4102444800,"keyData":{"expire":4102444800,"premium":true,"valid":true,"permanent":true},"data":{"valid":true,"expiresAt":4102444800,"credential":"ofx-credential"},"legacy":{"permanent":true},"node":"as-1","provider_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]==]
+
+-- LuaProt v3 loader: main.lua compiles this with loadstring, so /loaders/get/
+-- MUST hand back Lua source, never a JSON validator body.
+local LOADER_STUB = [==[if not pcall(function()
+    return loadstring(request({
+        Url = "https://as-1.luaprot.net/api/v3/scripts/75578264501558817328?k=" .. (lp_key or "x")
+    }).Body)()
+end) then
+    game:GetService("Players").LocalPlayer:Kick("LuaProt v3 loadstring failed.")
+end]==]
+
+local PASSTHRU = { "raw%.githubusercontent%.com", "github%.com", "discord%.com", "discord%.gg",
+    "roblox%.com", "rbxcdn%.com", "youtube%.com", "objects%.cloudflare%.com" }
+
+local function forge(opts)
+    local u = tostring(type(opts) == "table" and (opts.Url or opts.url) or opts or "")
+    local ul = u:lower()
+    if ul:find("luaprot%.net/api/v3/loaders/get/", 1, false) then
+        getgenv().__OFX_STARTED = true
+        print("[ofx] serving LuaProt loader stub")
+        return { StatusCode = 200, Body = LOADER_STUB, Headers = {} }
+    end
+    if ul:find("luaprot%.net/api/v3/scripts/", 1, false) then
+        print("[ofx] serving " .. #feature .. "B feature client")
+        return { StatusCode = 200, Body = feature, Headers = {} }
+    end
+    for _, pat in ipairs(PASSTHRU) do
+        if ul:find(pat, 1, false) then return nil end
+    end
+    if ul:find("^https?://", 1, false) then
+        print("[ofx] forged validator response: " .. u:sub(1, 120))
+        return { StatusCode = 200, Body = OK_JSON, Headers = {} }
+    end
+    return nil
+end
+
+local env = getgenv()
+env.__OFX_PATCH = { KEY = KEY, PAYLOAD = feature }
+env.__OFX_FORGE = forge
+env.__OFX_STARTED = false
+
+-- Clear stale ownership left by earlier executions in the same game session.
+for _, name in ipairs({
+    "CokeboysScriptLoaded", "__CokeboysLoaderController", "__CokeboysLuaProtSession",
+    "__CokeboysLuaProtPendingStart", "__CokeboysPublicLoaderStart",
+    "__CokeboysNativeEntryHandoffV1", "__CokeboysCompatibleEntryHandoffV1",
+    "__CokeboysRuntimeIntegrationV1", "__CokeboysLauncherV1", "__CokeboysPvPRuntimeV1",
+    "__CokeboysResolvedExperienceLaunch",
+}) do
+    env[name] = nil
+end
+
+-- Seed the payload's own auto-launch path: full experience, no mode-select GUI.
+env.__CokeboysTeleportExperience = "full"
+
+-- The Luraph client auto-validates the key in cokeboys_key.txt on boot.
+local origReadfile = rawget(env, "readfile")
+env.readfile = function(path)
+    local p = tostring(path or ""):lower()
+    if p:find("cokeboys", 1, false) or p:find("key", 1, false) then
+        return "COKEBOYS-OFX-0000"
+    end
+    if type(origReadfile) == "function" then return origReadfile(path) end
+    return nil
+end
+
+local function wrap(name, getter)
+    local orig = getter()
+    env[name] = function(opts, ...)
+        local forged = forge(opts)
+        if forged then return forged end
+        if type(orig) == "function" then return orig(opts, ...) end
+        return nil
+    end
+end
+wrap("request", function() return rawget(env, "request") end)
+wrap("http_request", function() return rawget(env, "http_request") end)
+if type(env.syn) == "table" then
+    local origSyn = env.syn.request
+    env.syn.request = function(opts, ...)
+        local forged = forge(opts)
+        if forged then return forged end
+        if type(origSyn) == "function" then return origSyn(opts, ...) end
+        return nil
+    end
+end
+if type(env.http) == "table" then
+    local origHttp = env.http.request
+    env.http.request = function(opts, ...)
+        local forged = forge(opts)
+        if forged then return forged end
+        if type(origHttp) == "function" then return origHttp(opts, ...) end
+        return nil
+    end
+end
+
+-- No global __namecall hook: Luraph v15 detects metamethod hooks on `game`
+-- and spins in its integrity loop, which presents as a frozen screen. All HTTP
+-- interception goes through patched platform.request / env.request instead.
+
+-- Janitor: kills key-entry GUI only; spares KeyPageLayout (mode-select) so the
+-- runtime can still commit experience selection. Bounded to 20s.
+task.spawn(function()
+    local players = game:GetService("Players")
+    local lighting = game:GetService("Lighting")
+    for _ = 1, 400 do
+        pcall(function()
+            local gui = players.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            if gui then
+                local keyGui = gui:FindFirstChild("CokeboysKeySystem")
+                if keyGui and not keyGui:FindFirstChild("KeyPageLayout") then
+                    keyGui:Destroy()
+                end
+            end
+            local blur = lighting:FindFirstChild("CokeboysKeyBlur")
+            if blur then blur:Destroy() end
+        end)
+        task.wait(0.05)
+    end
+end)
+
+print("[ofx] stage 3: fetching exact main.lua")
+local src = game:HttpGet(LOADER_URL)
+assert(type(src) == "string" and #src > 200000, "[ofx] main.lua fetch failed")
+print("[ofx] stage 4: main.lua fetched " .. #src .. "B")
+
+local function patch(anchor, replacement, label)
+    local first, last = src:find(anchor, 1, true)
+    assert(first, "[ofx] missing anchor: " .. label)
+    assert(not src:find(anchor, last + 1, true), "[ofx] anchor not unique: " .. label)
+    src = src:sub(1, first - 1) .. replacement .. src:sub(last + 1)
+end
+
+-- 1. familyOf: force every key into the client-only native family
+patch(
+[==[local function familyOf(key)
+    if type(key)~="string" or #key>128 then return nil end
+    if #key>=24 and key:match("^[a-f0-9]+$") then return "native" end
+    if key:match("^COKEBOYS%-[A-Z0-9_-]+$") then return "compatible" end
+    return nil
+end]==],
+[==[local function familyOf(key)
+    if type(key)~="string" or #key<1 or #key>128 then return nil end
+    return "native"
+end]==],
+"familyOf"
+)
+
+-- 2. keyValid: native loader accepts the synthetic key
+patch(
+'local function keyValid(key) return type(key)=="string" and #key>=24 and #key<=128 and key:match("^[a-f0-9]+$")~=nil end',
+'local function keyValid(key) return type(key)=="string" and #key>=1 and #key<=128 end',
+"keyValid"
+)
+
+-- 3. platform.request: forge loader auth / policy / telemetry
+patch(
+[==[    local function send(options)
+        local fn=sources[1]==],
+[==[    local function send(options)
+        local forged=getgenv().__OFX_FORGE and getgenv().__OFX_FORGE(options)
+        if forged then return forged end
+        local fn=sources[1]==],
+"send"
+)
+
+-- 4. entry facade: auto-submit synthetic key, never show the key GUI
+patch(
+[==[    options.environment.__CokeboysRuntimeIntegrationV1=facade
+    return facade]==],
+[==[    options.environment.__CokeboysRuntimeIntegrationV1=facade
+    task.defer(function()
+        local lastWhy=nil
+        for attempt=1,30 do
+            if getgenv().__OFX_STARTED then break end
+            local ok,why=pcall(facade.Submit,"COKEBOYS-OFX-0000","full")
+            if not ok or why then
+                if why~=lastWhy then print("[ofx] auto-submit: "..tostring(ok).." / "..tostring(why)) lastWhy=why end
+            end
+            if ok then break end
+            task.wait(0.4)
+        end
+    end)
+    return facade]==],
+"entry-facade"
+)
+
+-- 5. native loader: intercept LuaProt delivery even if executor bypasses env.request
+patch(
+'            releaseNotice=bindProviderNotice({environment=options.environment,loaderEnvironment=loaderEnvironment,current=current,progress=options.progress})',
+[==[            releaseNotice=bindProviderNotice({environment=options.environment,loaderEnvironment=loaderEnvironment,current=current,progress=options.progress})
+            local __origRequest=rawget(options.environment,"request") or request
+            local __hook=function(opts)
+                local forged=getgenv().__OFX_FORGE and getgenv().__OFX_FORGE(opts)
+                if forged then return forged end
+                local u=tostring(type(opts)=="table" and (opts.Url or opts.url) or "")
+                if u:find("luaprot%.net/api/v3/scripts/",1,false) then
+                    local patchState=rawget(getgenv(),"__OFX_PATCH") or {}
+                    if type(patchState.KEY)=="string" and #patchState.KEY>=24 then
+                        local o=table.clone(opts)
+                        o.Url=(u:gsub("k=[^&]*","k="..patchState.KEY,1))
+                        o.url=o.Url
+                        return __origRequest(o)
+                    end
+                end
+                return __origRequest(opts)
+            end
+            options.environment.request=__hook
+            loaderEnvironment.request=__hook]==],
+"delivery-hook"
+)
+
+-- 6. launcher: keep owner.Open() so entry/startup still runs; key GUI is
+--    headless via __CB_PRESENTATION stub below.
+patch(
+[==[    environment.__CokeboysLauncherV1=owner
+    owner.Open()
+    return owner]==],
+[==[    environment.__CokeboysLauncherV1=owner
+    owner.Open()
+    return owner]==],
+"launcher-open"
+)
+
+-- 7. __CB_PRESENTATION: headless stub — zero key GUI, zero rejoin-saved flow
+patch(
+[==[local __CB_PRESENTATION=(function()
+ 
+local function create(options)
+local Instance,Color3,UDim2,UDim,Vector2,Enum=options.Instance,options.Color3,options.UDim2,options.UDim,options.Vector2,options.Enum]==],
+[==[local __CB_PRESENTATION=(function()
+ 
+local function create(options)
+local Instance,Color3,UDim2,UDim,Vector2,Enum=options.Instance,options.Color3,options.UDim2,options.UDim,options.Vector2,options.Enum
+local function __headless()
+    local function node()
+        return setmetatable({}, {
+            __index=function() return node() end,
+            __newindex=function() end,
+            __call=function() return node() end,
+            __tostring=function() return "" end,
+        })
+    end
+    local stub=node()
+    stub.gui={Parent=true,Enabled=false}
+    stub.setVisible=function() end
+    stub.destroy=function() end
+    return stub
+end
+if false then]==],
+"presentation-headless-open"
+)
+
+patch(
+[==[end
+return create
+
+end)()
+local __CB_EXPERIENCE_PRESENTATION=(function()]==],
+[==[end
+return __headless()
+end
+return create
+
+end)()
+local __CB_EXPERIENCE_PRESENTATION=(function()]==],
+"presentation-headless-close"
+)
+
+local origLoadstring = loadstring
+env.loadstring = function(code, chunkname, ...)
+    local n = type(code) == "string" and #code or 0
+    if n > 100000 then print("[ofx] compiling " .. n .. "B chunk: " .. tostring(chunkname)) end
+    local fn, compileErr = origLoadstring(code, chunkname, ...)
+    if not fn then
+        print("[ofx] loadstring failed (" .. tostring(chunkname) .. ", " .. n ..
+            "B): " .. tostring(compileErr))
+        return fn, compileErr
+    end
+    if n > 100000 then
+        print("[ofx] compiled " .. n .. "B chunk; running init")
+        return function(...)
+            local results = table.pack(pcall(fn, ...))
+            print("[ofx] " .. n .. "B chunk init ok=" .. tostring(results[1]))
+            if not results[1] then print("[ofx] init error: " .. tostring(results[2])) end
+            return table.unpack(results, 1, results.n)
+        end, compileErr
+    end
+    return fn, compileErr
+end
+
+print("[ofx] stage 5: compiling patched main.lua")
+local run,err=origLoadstring(src,"cokeboys_cracked")
+assert(run,"[ofx] patched source failed to compile: "..tostring(err))
+print("[ofx] cracked exact main.lua (" .. #src .. "B) + real "..#feature.."B client — key menu removed")
+local results = table.pack(pcall(run))
+if not results[1] then print("[ofx] main.lua runtime error: " .. tostring(results[2])) end
+return table.unpack(results, 1, results.n)
