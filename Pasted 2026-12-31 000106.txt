@@ -8,6 +8,7 @@ local LOADER_URL  = "https://raw.githubusercontent.com/cokeboysclient/cokeboys-b
 local PAYLOAD_URL = "https://raw.githubusercontent.com/Viabha/cokeboys-bloxfruits/main/main.lua"
 local KEY = nil              -- FILL: DB-valid LuaProt key, only if you want LuaProt's own delivery
 local CAPTURED_PAYLOAD = nil -- FILL: local feature Lua source, overrides PAYLOAD_URL
+local CRACK_FEATURE_SOURCE = false -- Luraph v15 hashes its own source when modified; leave off
 
 print("[ofx] stage 1: fetching real feature client")
 local feature = CAPTURED_PAYLOAD
@@ -46,7 +47,7 @@ local function crackFeature(source)
     end
     return source
 end
-feature = crackFeature(feature)
+if CRACK_FEATURE_SOURCE then feature = crackFeature(feature) end
 
 -- Superset success body for every validator in the chain.
 local OK_JSON = [==[{"success":true,"valid":true,"ok":true,"allowed":true,"authenticated":true,"status":"VALID","code":200,"message":"ok","reason":"","credential":"ofx-credential","reporterId":"ofx","expiresAt":4102444800,"expires":4102444800,"expire":4102444800,"keyData":{"expire":4102444800,"premium":true,"valid":true,"permanent":true},"data":{"valid":true,"expiresAt":4102444800,"credential":"ofx-credential"},"legacy":{"permanent":true},"node":"as-1","provider_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]==]
@@ -73,6 +74,7 @@ local function forge(opts)
         return { StatusCode = 200, Body = LOADER_STUB, Headers = {} }
     end
     if ul:find("luaprot%.net/api/v3/scripts/", 1, false) then
+        getgenv().__OFX_STARTED = true
         print("[ofx] serving " .. #feature .. "B feature client")
         return { StatusCode = 200, Body = feature, Headers = {} }
     end
@@ -225,6 +227,8 @@ patch(
         local lastWhy=nil
         for attempt=1,30 do
             if getgenv().__OFX_STARTED then break end
+            local snap=pcall(facade.Snapshot)
+            if snap and facade.Snapshot().phase=="validating" then task.wait(0.4) continue end
             local ok,why=pcall(facade.Submit,"COKEBOYS-OFX-0000","full")
             if not ok or why then
                 if why~=lastWhy then print("[ofx] auto-submit: "..tostring(ok).." / "..tostring(why)) lastWhy=why end
@@ -317,6 +321,18 @@ return create
 end)()
 local __CB_EXPERIENCE_PRESENTATION=(function()]==],
 "presentation-headless-close"
+)
+
+-- 8. readLoader: intercept the /loaders/get/ HttpGet without a global
+--    __namecall hook (which Luraph v15 detects and spins on).
+patch(
+[==[                local ok,value=pcall(function() return game:HttpGet(url) end)]==],
+[==[                local ok,value=pcall(function()
+                    local forged=getgenv().__OFX_FORGE and getgenv().__OFX_FORGE({Url=url})
+                    if forged then return forged.Body end
+                    return game:HttpGet(url)
+                end)]==],
+"read-loader"
 )
 
 local origLoadstring = loadstring
